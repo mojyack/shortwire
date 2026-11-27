@@ -24,10 +24,11 @@ constexpr auto key_len = 32;
 static_assert(crypto::c20p1305::key_len == key_len);
 using Key = std::array<std::byte, key_len>;
 
-auto split_iv_enc(const std::span<const std::byte> data, const size_t iv_len) -> std::array<std::span<const std::byte>, 2> {
+template <size_t iv_len>
+auto split_iv_enc(const std::span<const std::byte> data) -> std::pair<BytesRef<iv_len>, BytesSpan> {
     const auto iv  = data.subspan(0, iv_len);
     const auto enc = data.subspan(iv_len);
-    return {iv, enc};
+    return {BytesRef<iv_len>(iv), enc};
 }
 
 auto get_packet_overhead(const bool tap, const EncMethod enc) -> size_t {
@@ -52,8 +53,8 @@ struct ShortWire {
     TimerEvent                conn_test_responded;
 
     auto calibrate_mtu() -> bool;
-    auto handle_payload_datagram(net::BytesRef data) -> bool;
-    auto handle_datagram(net::BytesRef data) -> bool;
+    auto handle_payload_datagram(BytesSpan data) -> bool;
+    auto handle_datagram(BytesSpan data) -> bool;
     auto vnic_reader_main() -> bool;
 
     auto connect(coop::TaskInjector& injector) -> coop::Async<bool>;
@@ -65,7 +66,7 @@ auto ShortWire::calibrate_mtu() -> bool {
 
     unwrap_mut(mtu, get_mtu(vnic.as_handle()));
     const auto overhead = get_packet_overhead(args.tap, args.enc);
-    auto       dummy    = net::BytesArray{proto::P2PPacketType::ConnectivityTest};
+    auto       dummy    = BytesVec{proto::P2PPacketType::ConnectivityTest};
 loop:
     ensure(mtu >= 500);
     dummy.resize(mtu + overhead);
@@ -92,22 +93,22 @@ finish:
     return true;
 }
 
-auto ShortWire::handle_payload_datagram(net::BytesRef data) -> bool {
+auto ShortWire::handle_payload_datagram(BytesSpan data) -> bool {
     auto decrypted = std::vector<std::byte>();
     switch(args.enc) {
     case EncMethod::None:
         break;
     case EncMethod::AES: {
         ensure(data.size() > crypto::aes::iv_len, "packet too short");
-        const auto [iv, enc] = split_iv_enc(data, crypto::aes::iv_len);
+        const auto [iv, enc] = split_iv_enc<crypto::aes::iv_len>(data);
         unwrap_mut(dec, crypto::aes::decrypt(dec_context.get(), key, iv, enc));
         decrypted = std::move(dec);
         data      = decrypted;
     } break;
     case EncMethod::C20P1305: {
         ensure(data.size() > crypto::c20p1305::iv_len, "packet too short");
-        const auto [iv, enc] = split_iv_enc(data, crypto::c20p1305::iv_len);
-        unwrap_mut(dec, crypto::c20p1305::decrypt(dec_context.get(), key, iv, enc));
+        const auto [iv, enc] = split_iv_enc<crypto::c20p1305::iv_len>(data);
+        unwrap_mut(dec, crypto::c20p1305::decrypt(dec_context.get(), key, iv, {}, enc));
         decrypted = std::move(dec);
         data      = decrypted;
     } break;
@@ -116,7 +117,7 @@ auto ShortWire::handle_payload_datagram(net::BytesRef data) -> bool {
     return true;
 }
 
-auto ShortWire::handle_datagram(net::BytesRef data) -> bool {
+auto ShortWire::handle_datagram(BytesSpan data) -> bool {
     ensure(!data.empty());
     switch(data[0]) {
     case proto::P2PPacketType::Payload: {
@@ -143,29 +144,29 @@ loop:
     const auto len = read(vnic.as_handle(), buf.data() + 1, buf.size() - 1);
     ensure(len > 0);
 
-    auto payload   = net::BytesRef();
-    auto encrypted = net::BytesArray();
+    auto payload   = BytesSpan();
+    auto encrypted = BytesVec();
 
     switch(args.enc) {
     case EncMethod::None:
-        payload = net::BytesRef{buf.data(), size_t(len) + 1};
+        payload = BytesSpan{buf.data(), size_t(len) + 1};
         break;
     case EncMethod::AES: {
-        const auto data = net::BytesRef{buf.data() + 1, size_t(len)};
+        const auto data = BytesSpan{buf.data() + 1, size_t(len)};
         encrypted.resize(1 /*pt*/ + crypto::aes::iv_len + crypto::aes::calc_encryption_buffer_size(data.size()));
-        const auto iv   = crypto::MutBytesRef(std::span(encrypted).subspan(1, crypto::aes::iv_len));
-        const auto dest = crypto::MutBytesRef(std::span(encrypted).subspan(1 + crypto::aes::iv_len));
-        random_engine.random_fill_fixed_len<crypto::aes::iv_len>(iv.data());
-        ensure(crypto::aes::encrypt(enc_context.get(), key, iv, data, dest));
+        const auto iv   = BytesMutSpan(std::span(encrypted).subspan(1, crypto::aes::iv_len));
+        const auto dest = BytesMutSpan(std::span(encrypted).subspan(1 + crypto::aes::iv_len));
+        random_engine.random_fill(iv);
+        ensure(crypto::aes::encrypt(enc_context.get(), key, BytesRef<crypto::aes::iv_len>(iv), data, dest));
         payload = encrypted;
     } break;
     case EncMethod::C20P1305: {
-        const auto data = net::BytesRef{buf.data() + 1, size_t(len)};
+        const auto data = BytesSpan{buf.data() + 1, size_t(len)};
         encrypted.resize(1 /*pt*/ + crypto::c20p1305::iv_len + crypto::c20p1305::calc_encryption_buffer_size(data.size()));
-        const auto iv   = crypto::MutBytesRef(std::span(encrypted).subspan(1, crypto::c20p1305::iv_len));
-        const auto dest = crypto::MutBytesRef(std::span(encrypted).subspan(1 + crypto::c20p1305::iv_len));
-        random_engine.random_fill_fixed_len<crypto::c20p1305::iv_len>(iv.data());
-        ensure(crypto::c20p1305::encrypt(enc_context.get(), key, iv, data, dest));
+        const auto iv   = BytesMutSpan(std::span(encrypted).subspan(1, crypto::c20p1305::iv_len));
+        const auto dest = BytesMutSpan(std::span(encrypted).subspan(1 + crypto::c20p1305::iv_len));
+        random_engine.random_fill(iv);
+        ensure(crypto::c20p1305::encrypt(enc_context.get(), key, BytesRef<crypto::c20p1305::iv_len>(iv), {}, data, dest));
         payload = encrypted;
     } break;
     }
@@ -210,7 +211,7 @@ auto ShortWire::connect(coop::TaskInjector& injector) -> coop::Async<bool> {
     // setup backend
     if(args.sig_method.get<PeerLinkerArgs>() != nullptr) {
         auto impl             = new plink::PeerLinkerClientBackend();
-        impl->on_auth_request = [this](std::string_view name, net::BytesRef) { return name == std::format("{}_client", args.username); };
+        impl->on_auth_request = [this](std::string_view name, BytesSpan) { return name == std::format("{}_client", args.username); };
         backend.reset(impl);
     } else {
         auto impl = new net::discord::DiscordClient();
@@ -233,7 +234,7 @@ auto ShortWire::connect(coop::TaskInjector& injector) -> coop::Async<bool> {
         auto plink_user_cert = std::string();
         if(method->user_cert_path != nullptr) {
             coop_unwrap(cert, read_file(method->user_cert_path), "failed to read user certificate");
-            plink_user_cert = from_span(cert);
+            plink_user_cert = span_as_str(cert);
         }
         auto params = plink::PeerLinkerClientBackend::Params{
             .peer_linker_addr = method->addr,
@@ -284,7 +285,7 @@ auto ShortWire::connect(coop::TaskInjector& injector) -> coop::Async<bool> {
     this->vnic = FileDescriptor(dev);
 
     // setup p2p
-    p2p.on_received      = [this](net::BytesRef data) { handle_datagram(data); };
+    p2p.on_received      = [this](BytesSpan data) { handle_datagram(data); };
     p2p.on_disconnected  = []() { std::quick_exit(1); };
     p2p.parser.send_data = [this](PrependableBuffer buffer) -> coop::Async<bool> {
         return parser.send_packet(proto::Signaling::pt, std::move(buffer));

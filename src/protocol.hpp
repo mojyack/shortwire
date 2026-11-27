@@ -20,7 +20,7 @@ struct Signaling {
     constexpr static auto pt = net::PacketID(0x03);
 
     SerdeFieldsBegin;
-    net::BytesArray SerdeField(payload);
+    BytesVec SerdeField(payload);
     SerdeFieldsEnd;
 };
 
