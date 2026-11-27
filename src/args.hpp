@@ -16,12 +16,16 @@ struct PeerLinkerArgs {
     uint16_t    port           = 8080;
 };
 
+#if defined(SHORTWIRE_DISCORD)
 struct DiscordArgs {
     const char* bot_token;
     uint64_t    channel_id;
 };
 
 using SignalingMethod = Variant<PeerLinkerArgs, DiscordArgs>;
+#else
+using SignalingMethod = Variant<PeerLinkerArgs>;
+#endif
 
 struct Args {
     const char*     username = nullptr;

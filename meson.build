@@ -8,7 +8,15 @@ add_project_arguments('-Wno-missing-field-initializers', language: 'cpp')
 add_project_arguments('-Wfatal-errors', language: 'cpp')
 
 subdir('src/plink')
-subdir('src/p2p/net/discord')
+
+discord_files = []
+discord_deps = []
+if dependency('dpp', required: get_option('discord')).found()
+    subdir('src/p2p/net/discord')
+    discord_files = netprotocol_discord_files
+    discord_deps = netprotocol_discord_deps
+    add_project_arguments('-DSHORTWIRE_DISCORD', language: 'cpp')
+endif
 
 executable(
     'shortwired',
@@ -20,8 +28,8 @@ executable(
         # 'src/crypto/cipher.cpp',   # included in plink
         # 'src/crypto/c20p1305.cpp', # included in plink
         'src/shortwired.cpp',
-    ) + plink_client_files + netprotocol_discord_files,
-    dependencies: [dependency('libjuice')] + plink_client_deps + crypto_utils_deps + netprotocol_discord_deps,
+    ) + plink_client_files + discord_files,
+    dependencies: [dependency('libjuice')] + plink_client_deps + crypto_utils_deps + discord_deps,
     install: true,
 )
 

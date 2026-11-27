@@ -1,0 +1,1 @@
+option('discord', type: 'feature', value: 'auto', description: 'enable discord signaling backend')

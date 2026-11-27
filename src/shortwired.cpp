@@ -8,7 +8,9 @@
 #include "crypto/c20p1305.hpp"
 #include "macros/coop-unwrap.hpp"
 #include "p2p/conn.hpp"
+#if defined(SHORTWIRE_DISCORD)
 #include "p2p/net/discord/client.hpp"
+#endif
 #include "p2p/net/packet-parser.hpp"
 #include "plink/peer-linker-client.hpp"
 #include "protocol.hpp"
@@ -213,9 +215,15 @@ auto ShortWire::connect(coop::TaskInjector& injector) -> coop::Async<bool> {
         auto impl             = new plink::PeerLinkerClientBackend();
         impl->on_auth_request = [this](std::string_view name, BytesSpan) { return name == std::format("{}_client", args.username); };
         backend.reset(impl);
-    } else {
+    }
+#if defined(SHORTWIRE_DISCORD)
+    else if(args.sig_method.get<DiscordArgs>() != nullptr) {
         auto impl = new net::discord::DiscordClient();
         backend.reset(impl);
+    }
+#endif
+    else {
+        PANIC();
     }
     backend->on_closed   = []() { std::quick_exit(1); };
     backend->on_received = [this](PrependableBuffer buffer) -> coop::Async<void> {
@@ -250,11 +258,15 @@ auto ShortWire::connect(coop::TaskInjector& injector) -> coop::Async<bool> {
             };
         }
         coop_ensure(co_await std::bit_cast<plink::PeerLinkerClientBackend*>(backend.get())->connect(std::move(params)));
-    } else if(const auto method = args.sig_method.get<DiscordArgs>()) {
+    }
+#if defined(SHORTWIRE_DISCORD)
+    else if(const auto method = args.sig_method.get<DiscordArgs>()) {
         auto& name_1 = args.server ? server_name : client_name;
         auto& name_2 = args.server ? client_name : server_name;
         coop_ensure(co_await std::bit_cast<net::discord::DiscordClient*>(backend.get())->connect(name_1, name_2, method->channel_id, method->bot_token, injector));
-    } else {
+    }
+#endif
+    else {
         PANIC();
     }
     std::println("backend ready");

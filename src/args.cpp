@@ -23,6 +23,7 @@ auto to_string<EncMethod>(const EncMethod& data) -> std::string {
 } // namespace args
 
 namespace {
+#if defined(SHORTWIRE_DISCORD)
 auto has_discord_args(const int argc, const char* const* const argv) -> bool {
     for(auto i = 1; i < argc; i += 1) {
         const auto str = std::string_view(argv[i]);
@@ -32,6 +33,7 @@ auto has_discord_args(const int argc, const char* const* const argv) -> bool {
     }
     return false;
 }
+#endif
 
 auto parse_cidr(const char* const cidr) -> std::optional<std::array<uint32_t, 2>> {
     auto a = uint8_t(), b = uint8_t(), c = uint8_t(), d = uint8_t(), m = uint8_t();
@@ -48,11 +50,14 @@ auto Args::parse(const int argc, const char* const* const argv) -> std::optional
     auto args   = Args();
     auto help   = false;
     auto parser = args::Parser<uint8_t, uint16_t, uint64_t, EncMethod>();
+#if defined(SHORTWIRE_DISCORD)
     if(has_discord_args(argc, argv)) {
         auto& method = args.sig_method.emplace<DiscordArgs>();
         parser.kwarg(&method.channel_id, {"-dc", "--discord-channel-id"}, "CHANNEL_ID", "discord channel id");
         parser.kwarg(&method.bot_token, {"-dt", "--discord-bot-token"}, "BOT_TOKEN", "discord bot token");
-    } else {
+    } else
+#endif
+    {
         auto& method = args.sig_method.emplace<PeerLinkerArgs>();
         parser.kwarg(&method.addr, {"-pa", "--peer-linker-addr"}, "HOSTNAME", "peer-linker address");
         parser.kwarg(&method.port, {"-pp", "--peer-linker-port"}, "PORT", "peer-linker port number", {.state = args::State::DefaultValue});
