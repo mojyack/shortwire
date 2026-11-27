@@ -1,4 +1,4 @@
 cutil https://github.com/mojyack/cutil.git 9bab1bbd6cd836bc5d3062ed7b48131ea63e35fe
 cutil-macros https://github.com/mojyack/cutil-macros.git e3d95d06be45548f4bd5a195a6c9a54a7b24f072
-peer-linker https://github.com/mojyack/peer-linker.git 551cb190531aca4a273f1882bd861649daa58571
+peer-linker https://github.com/mojyack/peer-linker.git 4c2676cb0241bdc4d8465dfe729116df69c77ba8
 datachannel-cpp https://github.com/mojyack/datachannel-cpp.git a2b33ac314266809b1eb6ff05a5ce8843a02265f
