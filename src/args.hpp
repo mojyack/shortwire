@@ -28,8 +28,9 @@ using SignalingMethod = Variant<PeerLinkerArgs>;
 #endif
 
 struct Args {
-    const char*     username = nullptr;
-    const char*     key_file = nullptr;
+    const char*     username    = nullptr;
+    const char*     key_file    = nullptr;
+    const char*     bind_device = nullptr;
     SignalingMethod sig_method;
     EncMethod       enc = EncMethod::None;
     uint32_t        address;

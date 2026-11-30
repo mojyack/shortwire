@@ -25,11 +25,18 @@ executable(
         'src/common.cpp',
         'src/crypto/aes.cpp',
         'src/p2p/conn.cpp',
+        'src/p2p/ice/addr.cpp',
+        'src/p2p/ice/agent.cpp',
+        'src/p2p/ice/sdp.cpp',
+        'src/p2p/ice/stun.cpp',
+        'src/p2p/ice/udp.cpp',
+        'src/crypto/hmac.cpp',
+        'src/crypto/sha.cpp',
         # 'src/crypto/cipher.cpp',   # included in plink
         # 'src/crypto/c20p1305.cpp', # included in plink
         'src/shortwired.cpp',
     ) + plink_client_files + discord_files,
-    dependencies: [dependency('libjuice')] + plink_client_deps + crypto_utils_deps + discord_deps,
+    dependencies: plink_client_deps + crypto_utils_deps + discord_deps,
     install: true,
 )
 

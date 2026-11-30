@@ -63,8 +63,6 @@ struct ShortWire {
 };
 
 auto ShortWire::calibrate_mtu() -> bool {
-    juice_set_log_level(JUICE_LOG_LEVEL_ERROR);
-    const auto log_level_cleaner = Cleaner{[] { juice_set_log_level(JUICE_LOG_LEVEL_WARN); }};
 
     unwrap_mut(mtu, get_mtu(vnic.as_handle()));
     const auto overhead = get_packet_overhead(args.tap, args.enc);
@@ -311,6 +309,7 @@ auto ShortWire::connect(coop::TaskInjector& injector) -> coop::Async<bool> {
         .stun_addr   = "stun.l.google.com",
         .stun_port   = 19302,
         .controlling = !args.server,
+        .bind_device = args.bind_device,
     }));
     std::println("connected");
 

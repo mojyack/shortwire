@@ -67,6 +67,7 @@ auto Args::parse(const int argc, const char* const* const argv) -> std::optional
     parser.kwarg(&args.username, {"-u", "--username"}, "USERNAME", "name to identify you from other users");
     parser.kwarg(&args.enc, {"-e", "--encryption-method"}, "none|aes|chacha20-poly1305", "server-only: encryption method to use", {.state = args::State::DefaultValue});
     parser.kwarg(&args.key_file, {"-k", "--key"}, "FILE", "shared key for encryption", {.state = args::State::Initialized});
+    parser.kwarg(&args.bind_device, {"-b", "--bind-device"}, "IFNAME", "network interface to bind p2p traffic to", {.state = args::State::Initialized});
     parser.kwflag(&args.server, {"-s", "--server"}, "act as a server");
     parser.kwflag(&args.tap, {"-t", "--tap"}, "server-only: use tap device instead of tun");
     parser.kwflag(&help, {"-h", "--help"}, "print this help message", {.no_error_check = true});
