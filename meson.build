@@ -18,7 +18,7 @@ if dependency('dpp', required: get_option('discord')).found()
     add_project_arguments('-DSHORTWIRE_DISCORD', language: 'cpp')
 endif
 
-executable(
+shortwired = executable(
     'shortwired',
     files(
         'src/args.cpp',
@@ -47,3 +47,7 @@ executable(
         'src/tun-test.cpp',
     ),
 )
+
+if get_option('test')
+    subdir('tests')
+endif

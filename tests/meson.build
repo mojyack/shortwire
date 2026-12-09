@@ -1,0 +1,38 @@
+# signaling server for the end-to-end test
+peer_linker = executable(
+    'peer-linker',
+    files(
+        '../src/plink/crypto/base64.cpp',
+        '../src/plink/crypto/hmac.cpp',
+        '../src/plink/peer-linker.cpp',
+        '../src/plink/server.cpp',
+        '../src/plink/session-key.cpp',
+        '../src/plink/spawn/process.cpp',
+    ) + netprotocol_files + netprotocol_tcp_server_files + netprotocol_enc_server_files,
+    dependencies: netprotocol_deps + netprotocol_tcp_deps + netprotocol_enc_deps + crypto_utils_deps,
+)
+
+# connects network namespaces, substitutes for veth
+netns_link = executable(
+    'netns-link',
+    files('netns-link.cpp'),
+)
+
+# each test runs two daemons in its own network namespaces and pings through the tunnel
+e2e = find_program('e2e.sh')
+# [name, max udp packet size on the link (0 for unlimited), server args]
+foreach t : [
+    ['e2e-tun', 0, []],
+    ['e2e-tun-aes', 0, ['-e', 'aes']],
+    ['e2e-tun-c20p1305', 0, ['-e', 'chacha20-poly1305']],
+    ['e2e-tap-c20p1305', 0, ['-e', 'chacha20-poly1305', '-t']],
+    # forces mtu calibration to time out several times
+    ['e2e-mtu-blackhole', 1450, ['-e', 'chacha20-poly1305']],
+]
+    test(
+        t[0],
+        e2e,
+        args: [shortwired, peer_linker, netns_link, t[1].to_string()] + t[2],
+        timeout: 60,
+    )
+endforeach

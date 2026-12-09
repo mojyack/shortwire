@@ -30,6 +30,14 @@ meson setup build -Dbuildtype=release
 ninja -C build
 ```
 
+## test
+end-to-end tests run two daemons in unprivileged user/network namespaces, so no root privileges are required.  
+`unshare`, `nsenter`, `ip`, `ping` and `stdbuf` are needed.
+```
+meson setup build-test -Dtest=true
+meson test -C build-test
+```
+
 # Usage
 ## generate encryption key
 key length must be 32 bytes.  

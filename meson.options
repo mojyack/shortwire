@@ -1,1 +1,2 @@
 option('discord', type: 'feature', value: 'auto', description: 'enable discord signaling backend')
+option('test', type: 'boolean', value: false, description: 'build tests')
