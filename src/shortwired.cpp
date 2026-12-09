@@ -8,14 +8,13 @@
 
 #include "args.hpp"
 #include "common.hpp"
-#include "crypto/aes.hpp"
-#include "crypto/c20p1305.hpp"
 #include "macros/coop-unwrap.hpp"
 #include "p2p/conn.hpp"
 #if defined(SHORTWIRE_DISCORD)
 #include "p2p/net/discord/client.hpp"
 #endif
 #include "p2p/net/packet-parser.hpp"
+#include "packet-cipher.hpp"
 #include "plink/peer-linker-client.hpp"
 #include "protocol.hpp"
 #include "util/fd.hpp"
@@ -24,37 +23,22 @@
 #include "util/span.hpp"
 
 namespace {
-constexpr auto key_len = 32;
-static_assert(crypto::c20p1305::key_len == key_len);
-using Key = std::array<std::byte, key_len>;
+using Key = std::array<std::byte, PacketCipher::key_len>;
 
-template <size_t iv_len>
-auto split_iv_enc(const std::span<const std::byte> data) -> std::pair<BytesRef<iv_len>, BytesSpan> {
-    const auto iv  = data.subspan(0, iv_len);
-    const auto enc = data.subspan(iv_len);
-    return {BytesRef<iv_len>(iv), enc};
-}
-
-auto get_packet_overhead(const bool tap, const EncMethod enc) -> size_t {
-    const auto header_len = (tap ? 14 : 0) + sizeof(proto::P2PPacketType::Payload);
-    switch(enc) {
-    case EncMethod::None:
-        return header_len;
-    case EncMethod::AES:
-        return header_len + crypto::aes::iv_len + crypto::aes::block_len; // +block_len is worst case
-    case EncMethod::C20P1305:
-        return header_len + crypto::c20p1305::iv_len + crypto::c20p1305::tag_len;
-    }
-}
+// large enough for any udp datagram
+constexpr auto max_packet_len = 65536;
 
 struct ShortWire {
-    Args                      args;
-    net::PacketParser         parser;
-    p2p::Connection           p2p;
-    FileDescriptor            vnic;
-    crypto::AutoCipherContext dec_context;
-    Key                       key;
-    coop::SingleEvent*        conn_test_responded = nullptr; // valid while calibrate_mtu() is waiting
+    Args                        args;
+    net::PacketParser           parser;
+    p2p::Connection             p2p;
+    FileDescriptor              vnic;
+    std::optional<PacketCipher> enc_cipher; // used by vnic_reader_main()
+    std::optional<PacketCipher> dec_cipher; // used by handle_payload_datagram()
+    BytesVec                    dec_buffer          = BytesVec(max_packet_len);
+    coop::SingleEvent*          conn_test_responded = nullptr; // valid while calibrate_mtu() is waiting
+
+    auto get_packet_overhead() const -> size_t;
 
     auto calibrate_mtu() -> coop::Async<bool>;
     auto handle_payload_datagram(BytesSpan data) -> bool;
@@ -64,9 +48,14 @@ struct ShortWire {
     auto connect(coop::TaskInjector& injector) -> coop::Async<bool>;
 };
 
+auto ShortWire::get_packet_overhead() const -> size_t {
+    const auto header_len = (args.tap ? 14 : 0) + sizeof(proto::P2PPacketType::Payload);
+    return header_len + (enc_cipher ? enc_cipher->max_overhead() : 0);
+}
+
 auto ShortWire::calibrate_mtu() -> coop::Async<bool> {
     coop_unwrap_mut(mtu, get_mtu(vnic.as_handle()));
-    const auto overhead = get_packet_overhead(args.tap, args.enc);
+    const auto overhead = get_packet_overhead();
     auto       dummy    = BytesVec{proto::P2PPacketType::ConnectivityTest};
 loop:
     coop_ensure(mtu >= 500);
@@ -102,24 +91,11 @@ finish:
 }
 
 auto ShortWire::handle_payload_datagram(BytesSpan data) -> bool {
-    auto decrypted = std::vector<std::byte>();
-    switch(args.enc) {
-    case EncMethod::None:
-        break;
-    case EncMethod::AES: {
-        ensure(data.size() > crypto::aes::iv_len, "packet too short");
-        const auto [iv, enc] = split_iv_enc<crypto::aes::iv_len>(data);
-        unwrap_mut(dec, crypto::aes::decrypt(dec_context.get(), key, iv, enc));
-        decrypted = std::move(dec);
-        data      = decrypted;
-    } break;
-    case EncMethod::C20P1305: {
-        ensure(data.size() > crypto::c20p1305::iv_len, "packet too short");
-        const auto [iv, enc] = split_iv_enc<crypto::c20p1305::iv_len>(data);
-        unwrap_mut(dec, crypto::c20p1305::decrypt(dec_context.get(), key, iv, {}, enc));
-        decrypted = std::move(dec);
-        data      = decrypted;
-    } break;
+    if(dec_cipher) {
+        const auto iv_len = dec_cipher->iv_len();
+        ensure(data.size() > iv_len, "packet too short");
+        unwrap(len, dec_cipher->decrypt(data.subspan(0, iv_len), data.subspan(iv_len), dec_buffer));
+        data = BytesSpan(dec_buffer).subspan(0, len);
     }
     ensure(size_t(write(vnic.as_handle(), data.data(), data.size())) == data.size(), "{}", strerror(errno));
     return true;
@@ -146,39 +122,27 @@ auto ShortWire::handle_datagram(BytesSpan data) -> bool {
 }
 
 auto ShortWire::vnic_reader_main() -> coop::Async<bool> {
-    auto buf           = std::array<std::byte, 1 /*pt*/ + 1536>{proto::P2PPacketType::Payload};
-    auto enc_context   = crypto::AutoCipherContext(crypto::alloc_cipher_context());
+    // pt + plain packet
+    auto buf = BytesVec(1 + max_packet_len);
+    buf[0]   = proto::P2PPacketType::Payload;
+    // pt + iv + encrypted packet
+    auto encrypted = BytesVec(enc_cipher ? 1 + max_packet_len + enc_cipher->max_overhead() : 0);
+    if(enc_cipher) {
+        encrypted[0] = proto::P2PPacketType::Payload;
+    }
     auto random_engine = RandomEngine();
 loop:
     coop_ensure(!(co_await coop::wait_for_file(vnic.as_handle(), true, false)).error);
     const auto len = read(vnic.as_handle(), buf.data() + 1, buf.size() - 1);
     coop_ensure(len > 0, "{}", strerror(errno));
 
-    auto payload   = BytesSpan();
-    auto encrypted = BytesVec();
-
-    switch(args.enc) {
-    case EncMethod::None:
-        payload = BytesSpan{buf.data(), size_t(len) + 1};
-        break;
-    case EncMethod::AES: {
-        const auto data = BytesSpan{buf.data() + 1, size_t(len)};
-        encrypted.resize(1 /*pt*/ + crypto::aes::iv_len + crypto::aes::calc_encryption_buffer_size(data.size()));
-        const auto iv   = BytesMutSpan(std::span(encrypted).subspan(1, crypto::aes::iv_len));
-        const auto dest = BytesMutSpan(std::span(encrypted).subspan(1 + crypto::aes::iv_len));
+    auto payload = BytesSpan(buf.data(), size_t(len) + 1);
+    if(enc_cipher) {
+        const auto iv_len = enc_cipher->iv_len();
+        const auto iv     = BytesMutSpan(encrypted).subspan(1, iv_len);
         random_engine.random_fill(iv);
-        coop_ensure(crypto::aes::encrypt(enc_context.get(), key, BytesRef<crypto::aes::iv_len>(iv), data, dest));
-        payload = encrypted;
-    } break;
-    case EncMethod::C20P1305: {
-        const auto data = BytesSpan{buf.data() + 1, size_t(len)};
-        encrypted.resize(1 /*pt*/ + crypto::c20p1305::iv_len + crypto::c20p1305::calc_encryption_buffer_size(data.size()));
-        const auto iv   = BytesMutSpan(std::span(encrypted).subspan(1, crypto::c20p1305::iv_len));
-        const auto dest = BytesMutSpan(std::span(encrypted).subspan(1 + crypto::c20p1305::iv_len));
-        random_engine.random_fill(iv);
-        coop_ensure(crypto::c20p1305::encrypt(enc_context.get(), key, BytesRef<crypto::c20p1305::iv_len>(iv), {}, data, dest));
-        payload = encrypted;
-    } break;
+        coop_unwrap(enc_len, enc_cipher->encrypt(iv, payload.subspan(1), BytesMutSpan(encrypted).subspan(1 + iv_len)));
+        payload = BytesSpan(encrypted).subspan(0, 1 + iv_len + enc_len);
     }
 
     if(const auto ret = p2p.send_data(payload); ret != p2p::SendResult::Success) {
@@ -289,11 +253,15 @@ auto ShortWire::connect(coop::TaskInjector& injector) -> coop::Async<bool> {
         co_await server_params_received;
     }
     if(args.enc != EncMethod::None) {
-        dec_context.reset(crypto::alloc_cipher_context());
         coop_ensure(args.key_file != nullptr, "private key required");
         coop_unwrap(key_b, read_file(args.key_file));
+        auto key = Key();
         coop_ensure(key_b.size() == key.size());
         std::memcpy(key.data(), key_b.data(), key.size());
+        coop_unwrap_mut(enc, PacketCipher::create(args.enc, key, true));
+        coop_unwrap_mut(dec, PacketCipher::create(args.enc, key, false));
+        enc_cipher.emplace(std::move(enc));
+        dec_cipher.emplace(std::move(dec));
     } else {
         WARN("continuing without encryption");
     }
