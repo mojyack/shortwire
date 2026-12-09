@@ -42,3 +42,13 @@ foreach t : [
         timeout: 60,
     )
 endforeach
+
+# throughput and cpu usage benchmark, `meson test -C BUILDDIR --benchmark`
+# needs iperf3, use a release build (-Dbuildtype=release) to get meaningful numbers
+benchmark(
+    'bench',
+    find_program('bench.py'),
+    args: [shortwired, peer_linker],
+    timeout: 600,
+    verbose: true,
+)

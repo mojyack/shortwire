@@ -38,6 +38,13 @@ meson setup build-test -Dtest=true
 meson test -C build-test
 ```
 
+a benchmark measures the throughput and the cpu usage of the daemons in the same environment, with `iperf3`.  
+`tests/bench-ab.py` compares multiple binaries with interleaved runs.
+```
+meson setup build-bench -Dtest=true -Dbuildtype=release
+meson test -C build-bench --benchmark
+```
+
 # Usage
 ## generate encryption key
 key length must be 32 bytes.  
