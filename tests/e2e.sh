@@ -9,9 +9,12 @@
 #   link$i and wan in inner netns $i are connected by netns-link
 #   all vnics share the same subnet, so each pair relies on the host route to its peer
 #
-# usage: e2e.sh SHORTWIRED PEER_LINKER NETNS_LINK MAX_UDP_PACKET_SIZE PAIRS [SERVER_ARGS...]
+# usage: e2e.sh SHORTWIRED PEER_LINKER NETNS_LINK MAX_UDP_PACKET_SIZE LINK_MTU PAIRS [SERVER_ARGS...]
 #   MAX_UDP_PACKET_SIZE: udp packets larger than this are dropped by the link, 0 for unlimited
 #                        the daemons are expected to calibrate the mtu below it
+#   LINK_MTU: mtu of the link devices, 0 for default
+#             the kernel would fragment larger datagrams, so the daemons are expected to
+#             calibrate the mtu so that the outer packets fit in it without fragmentation
 #   PAIRS: number of server-client pairs to run at the same time
 #   -e METHOD in SERVER_ARGS enables encryption with a generated key
 set -u
@@ -24,8 +27,9 @@ shortwired=$(realpath "$1")
 peer_linker=$(realpath "$2")
 netns_link=$(realpath "$3")
 max_udp_packet_size=$4
-num_pairs=$5
-shift 5
+link_mtu=$5
+num_pairs=$6
+shift 6
 server_args=("$@")
 
 workdir=$(mktemp -d)
@@ -87,16 +91,28 @@ for ((i = 0; i < num_pairs; i += 1)); do
     in_inner $i ip link set lo up || fail "failed to setup network"
     in_inner $i ip addr add 10.0.$i.2/24 dev wan || fail "failed to setup network"
     in_inner $i ip link set wan up || fail "failed to setup network"
+    if [[ $link_mtu != 0 ]]; then
+        ip link set link$i mtu $link_mtu || fail "failed to setup network"
+        in_inner $i ip link set wan mtu $link_mtu || fail "failed to setup network"
+    fi
 done
 
 # prepare key
+# also compute the per-packet overhead added by shortwired: packet type + iv + tag/padding
 common_args=(-pp 8080)
-for arg in "${server_args[@]}"; do
-    if [[ $arg == -e ]]; then
+overhead=1
+for ((j = 0; j < ${#server_args[@]}; j += 1)); do
+    case ${server_args[j]} in
+    -e)
         head -c 32 /dev/urandom >"$workdir/key.bin"
         common_args+=(-k "$workdir/key.bin")
-        break
-    fi
+        case ${server_args[j + 1]} in
+        aes) overhead=$((overhead + 16 + 16)) ;;
+        chacha20-poly1305) overhead=$((overhead + 12 + 16)) ;;
+        esac
+        ;;
+    -t) overhead=$((overhead + 14)) ;;
+    esac
 done
 
 # start processes
@@ -139,6 +155,11 @@ for ((i = 0; i < num_pairs; i += 1)); do
         [[ -n $mtu && $mtu -ge 1300 ]] || fail "$side mtu calibrated to \"$mtu\""
         if [[ $max_udp_packet_size != 0 ]]; then
             [[ $mtu -lt $max_udp_packet_size ]] || fail "$side mtu calibrated to $mtu, exceeding the link limit $max_udp_packet_size"
+        fi
+        if [[ $link_mtu != 0 ]]; then
+            # ipv4 header + udp header + shortwire overhead
+            outer=$((mtu + 20 + 8 + overhead))
+            [[ $outer -le $link_mtu ]] || fail "$side mtu calibrated to $mtu, outer packets ($outer) are fragmented on the link (mtu $link_mtu)"
         fi
     done
 
