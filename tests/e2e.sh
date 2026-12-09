@@ -9,7 +9,7 @@
 #   link$i and wan in inner netns $i are connected by netns-link
 #   all vnics share the same subnet, so each pair relies on the host route to its peer
 #
-# usage: e2e.sh SHORTWIRED PEER_LINKER NETNS_LINK MAX_UDP_PACKET_SIZE LINK_MTU PAIRS [SERVER_ARGS...]
+# usage: e2e.sh SHORTWIRED PEER_LINKER NETNS_LINK TCP_TRANSFER MAX_UDP_PACKET_SIZE LINK_MTU PAIRS [SERVER_ARGS...]
 #   MAX_UDP_PACKET_SIZE: udp packets larger than this are dropped by the link, 0 for unlimited
 #                        the daemons are expected to calibrate the mtu below it
 #   LINK_MTU: mtu of the link devices, 0 for default
@@ -26,10 +26,11 @@ fi
 shortwired=$(realpath "$1")
 peer_linker=$(realpath "$2")
 netns_link=$(realpath "$3")
-max_udp_packet_size=$4
-link_mtu=$5
-num_pairs=$6
-shift 6
+tcp_transfer=$(realpath "$4")
+max_udp_packet_size=$5
+link_mtu=$6
+num_pairs=$7
+shift 7
 server_args=("$@")
 
 workdir=$(mktemp -d)
@@ -172,6 +173,19 @@ for ((i = 0; i < num_pairs; i += 1)); do
     # bursts of packets, read from the vnic and sent at once
     ping -c 64 -l 16 -i 0.01 -W 2 -s 1200 $client_addr >>"$workdir/ping.log" 2>&1 || fail "burst ping server$i -> client$i failed"
     in_inner $i ping -c 64 -l 16 -i 0.01 -W 2 -s 1200 $server_addr >>"$workdir/ping.log" 2>&1 || fail "burst ping client$i -> server$i failed"
+
+    # bulk tcp, the stream is verified by the receiver
+    transfer_bytes=$((16 * 1024 * 1024))
+    in_inner $i timeout 30 "$tcp_transfer" recv $client_addr 5201 $transfer_bytes >"$workdir/tcp-recv$i.log" 2>&1 &
+    recv_pid=$!
+    wait_for_line "$workdir/tcp-recv$i.log" "^ready" $recv_pid
+    timeout 20 "$tcp_transfer" send $client_addr 5201 $transfer_bytes >"$workdir/tcp-send$i.log" 2>&1 || fail "tcp send server$i -> client$i failed"
+    wait $recv_pid || fail "tcp recv server$i -> client$i failed"
+    timeout 30 "$tcp_transfer" recv $server_addr 5202 $transfer_bytes >"$workdir/tcp-recv$i.log" 2>&1 &
+    recv_pid=$!
+    wait_for_line "$workdir/tcp-recv$i.log" "^ready" $recv_pid
+    in_inner $i timeout 20 "$tcp_transfer" send $server_addr 5202 $transfer_bytes >"$workdir/tcp-send$i.log" 2>&1 || fail "tcp send client$i -> server$i failed"
+    wait $recv_pid || fail "tcp recv client$i -> server$i failed"
 done
 
 for ((i = 0; i < num_pairs; i += 1)); do

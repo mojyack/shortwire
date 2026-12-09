@@ -7,6 +7,7 @@ struct VNICParams {
     uint32_t mask;
     uint32_t mtu;
     bool     tap;
+    bool     vnet_hdr = false; // IFF_VNET_HDR with checksum and tcp segmentation offloads, see vnet.hpp
 };
 
 auto print_mac_addr(const uint8_t* addr) -> void;

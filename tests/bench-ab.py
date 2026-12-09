@@ -15,7 +15,7 @@ bins = [x.split("=", 1) for x in rest[:sep]]
 bench_args = rest[sep + 1:]
 for _ in range(rounds):
     for label, binary in bins:
-        for attempt in range(3):
+        for attempt in range(5):
             res = subprocess.run([sys.executable, os.path.join(here, "bench.py"), "--label", label, "--json", out, *bench_args, binary, peer_linker],
                                  capture_output=True, text=True)
             if res.returncode == 0:

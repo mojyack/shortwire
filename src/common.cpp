@@ -30,10 +30,15 @@ auto setup_virtual_nic(const VNICParams& params) -> std::optional<int> {
 
     // create device
     auto ifr      = ifreq();
-    ifr.ifr_flags = (params.tap ? IFF_TAP : IFF_TUN) | IFF_NO_PI;
+    ifr.ifr_flags = (params.tap ? IFF_TAP : IFF_TUN) | IFF_NO_PI | (params.vnet_hdr ? IFF_VNET_HDR : 0);
     strncpy(ifr.ifr_name, "tun%d", IFNAMSIZ);
     ensure(ioctl(dev.as_handle(), TUNSETIFF, &ifr) == 0);
     std::println("interface created: {}", ifr.ifr_name);
+    if(params.vnet_hdr) {
+        // the kernel may pass large tcp packets (tso) and packets without checksums, and accepts them too
+        const auto offloads = TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6;
+        ensure(ioctl(dev.as_handle(), TUNSETOFFLOAD, offloads) == 0, "{}", strerror(errno));
+    }
 
     // dummy socket for setting parameters
     const auto sock = FileDescriptor(socket(AF_INET, SOCK_DGRAM, 0));

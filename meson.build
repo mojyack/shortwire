@@ -33,6 +33,7 @@ shortwired = executable(
         'src/crypto/hmac.cpp',
         'src/crypto/sha.cpp',
         'src/packet-cipher.cpp',
+        'src/vnet.cpp',
         # 'src/crypto/cipher.cpp',   # included in plink
         # 'src/crypto/c20p1305.cpp', # included in plink
         'src/shortwired.cpp',
