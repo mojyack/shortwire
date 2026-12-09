@@ -20,19 +20,22 @@ netns_link = executable(
 
 # each test runs two daemons in its own network namespaces and pings through the tunnel
 e2e = find_program('e2e.sh')
-# [name, max udp packet size on the link (0 for unlimited), server args]
+# [name, max udp packet size on the link (0 for unlimited), number of pairs, server args]
 foreach t : [
-    ['e2e-tun', 0, []],
-    ['e2e-tun-aes', 0, ['-e', 'aes']],
-    ['e2e-tun-c20p1305', 0, ['-e', 'chacha20-poly1305']],
-    ['e2e-tap-c20p1305', 0, ['-e', 'chacha20-poly1305', '-t']],
+    ['e2e-tun', 0, 1, []],
+    ['e2e-tun-aes', 0, 1, ['-e', 'aes']],
+    ['e2e-tun-c20p1305', 0, 1, ['-e', 'chacha20-poly1305']],
+    ['e2e-tap-c20p1305', 0, 1, ['-e', 'chacha20-poly1305', '-t']],
     # forces mtu calibration to time out several times
-    ['e2e-mtu-blackhole', 1450, ['-e', 'chacha20-poly1305']],
+    ['e2e-mtu-blackhole', 1450, 1, ['-e', 'chacha20-poly1305']],
+    # multiple vnics in the same subnet
+    ['e2e-multi-tun', 0, 2, ['-e', 'chacha20-poly1305']],
+    ['e2e-multi-tap', 0, 2, ['-e', 'chacha20-poly1305', '-t']],
 ]
     test(
         t[0],
         e2e,
-        args: [shortwired, peer_linker, netns_link, t[1].to_string()] + t[2],
+        args: [shortwired, peer_linker, netns_link, t[1].to_string(), t[2].to_string()] + t[3],
         timeout: 60,
     )
 endforeach

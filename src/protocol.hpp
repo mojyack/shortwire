@@ -30,6 +30,16 @@ struct ServerParameters {
     SerdeFieldsBegin;
     EncMethod SerdeField(enc);
     bool      SerdeField(tap);
+    uint32_t  SerdeField(address); // vnic address of the server
+    SerdeFieldsEnd;
+};
+
+// response to ServerParameters
+struct ClientParameters {
+    constexpr static auto pt = net::PacketID(0x05);
+
+    SerdeFieldsBegin;
+    uint32_t SerdeField(address); // vnic address of the client
     SerdeFieldsEnd;
 };
 

@@ -197,6 +197,7 @@ auto ShortWire::connect(coop::TaskInjector& injector) -> coop::Async<bool> {
 
     // setup parser
     auto server_params_received = coop::SingleEvent();
+    auto peer_address           = uint32_t();
     auto signaling_ready        = coop::SingleEvent();
 
     parser.send_data = [&](PrependableBuffer buffer) -> coop::Async<bool> {
@@ -209,12 +210,13 @@ auto ShortWire::connect(coop::TaskInjector& injector) -> coop::Async<bool> {
     parser.callbacks.by_type[proto::Signaling::pt] = [this](net::Header /*header*/, PrependableBuffer buffer) -> coop::Async<bool> {
         return p2p.push_signaling_data(std::move(buffer));
     };
-    parser.callbacks.by_type[proto::ServerParameters::pt] = [this, &server_params_received](net::Header header, PrependableBuffer buffer) -> coop::Async<bool> {
+    parser.callbacks.by_type[proto::ServerParameters::pt] = [this, &server_params_received, &peer_address](net::Header header, PrependableBuffer buffer) -> coop::Async<bool> {
         co_unwrap_v_mut(request, (serde::load<net::BinaryFormat, proto::ServerParameters>(buffer.body())));
-        args.enc = request.enc;
-        args.tap = request.tap;
+        args.enc     = request.enc;
+        args.tap     = request.tap;
+        peer_address = request.address;
         server_params_received.notify();
-        co_ensure_v(co_await parser.send_packet(proto::Success{}, header.id));
+        co_ensure_v(co_await parser.send_packet(proto::ClientParameters{args.address}, header.id));
         co_return true;
     };
 
@@ -281,7 +283,8 @@ auto ShortWire::connect(coop::TaskInjector& injector) -> coop::Async<bool> {
 
     // exchange parameters
     if(args.server) {
-        coop_ensure(co_await parser.receive_response<proto::Success>(proto::ServerParameters{args.enc, args.tap}));
+        coop_unwrap(response, co_await parser.receive_response<proto::ClientParameters>(proto::ServerParameters{args.enc, args.tap, args.address}));
+        peer_address = response.address;
     } else {
         co_await server_params_received;
     }
@@ -303,6 +306,8 @@ auto ShortWire::connect(coop::TaskInjector& injector) -> coop::Async<bool> {
                          .tap     = args.tap,
                      }));
     this->vnic = FileDescriptor(dev);
+    // the subnet route may be owned by another vnic, so route the peer address explicitly
+    coop_ensure(add_host_route(dev, peer_address), "failed to add route to peer");
 
     // setup p2p
     p2p.on_received      = [this](BytesSpan data) { handle_datagram(data); };

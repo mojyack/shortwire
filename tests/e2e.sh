@@ -4,13 +4,15 @@
 # runs inside an unprivileged user namespace, so no root privileges are required.
 #
 # topology:
-#   outer netns: peer-linker, server daemon, link0 10.0.0.1/24, vnic 192.168.2.1/24
-#   inner netns: client daemon,              link1 10.0.0.2/24, vnic 192.168.2.2/24
-#   link0 and link1 are connected by netns-link
+#   outer netns:    peer-linker, server daemons, link$i 10.0.$i.1/24, vnics 192.168.2.$((4i+1))/24
+#   inner netns $i: client daemon $i,            wan    10.0.$i.2/24, vnic  192.168.2.$((4i+2))/24
+#   link$i and wan in inner netns $i are connected by netns-link
+#   all vnics share the same subnet, so each pair relies on the host route to its peer
 #
-# usage: e2e.sh SHORTWIRED PEER_LINKER NETNS_LINK MAX_UDP_PACKET_SIZE [SERVER_ARGS...]
+# usage: e2e.sh SHORTWIRED PEER_LINKER NETNS_LINK MAX_UDP_PACKET_SIZE PAIRS [SERVER_ARGS...]
 #   MAX_UDP_PACKET_SIZE: udp packets larger than this are dropped by the link, 0 for unlimited
 #                        the daemons are expected to calibrate the mtu below it
+#   PAIRS: number of server-client pairs to run at the same time
 #   -e METHOD in SERVER_ARGS enables encryption with a generated key
 set -u
 
@@ -22,7 +24,8 @@ shortwired=$(realpath "$1")
 peer_linker=$(realpath "$2")
 netns_link=$(realpath "$3")
 max_udp_packet_size=$4
-shift 4
+num_pairs=$5
+shift 5
 server_args=("$@")
 
 workdir=$(mktemp -d)
@@ -46,6 +49,13 @@ fail() {
     exit 1
 }
 
+# in_inner INDEX COMMAND...
+in_inner() {
+    local index=$1
+    shift
+    nsenter --net=/proc/${inners[index]}/ns/net "$@"
+}
+
 # wait_for_line FILE PATTERN PID
 wait_for_line() {
     for _ in $(seq 300); do
@@ -57,29 +67,30 @@ wait_for_line() {
 }
 
 # setup network
-unshare --net sleep infinity &
-inner=$!
-pids+=($inner)
-in_inner() {
-    nsenter --net=/proc/$inner/ns/net "$@"
-}
-sleep 0.1 # wait for unshare
-link_args=(/proc/$inner/ns/net)
-if [[ $max_udp_packet_size != 0 ]]; then
-    link_args+=($max_udp_packet_size)
-fi
-"$netns_link" "${link_args[@]}" >"$workdir/netns-link.log" 2>&1 &
-pids+=($!)
-wait_for_line "$workdir/netns-link.log" "^ready" $!
+# pair i has its own inner netns, connected to the outer netns by link$i
 ip link set lo up || fail "failed to setup network"
-ip addr add 10.0.0.1/24 dev link0 || fail "failed to setup network"
-ip link set link0 up || fail "failed to setup network"
-in_inner ip link set lo up || fail "failed to setup network"
-in_inner ip addr add 10.0.0.2/24 dev link1 || fail "failed to setup network"
-in_inner ip link set link1 up || fail "failed to setup network"
+inners=()
+for ((i = 0; i < num_pairs; i += 1)); do
+    unshare --net sleep infinity &
+    inners+=($!)
+    pids+=($!)
+    sleep 0.1 # wait for unshare
+    link_args=(/proc/${inners[i]}/ns/net link$i wan)
+    if [[ $max_udp_packet_size != 0 ]]; then
+        link_args+=($max_udp_packet_size)
+    fi
+    "$netns_link" "${link_args[@]}" >"$workdir/netns-link$i.log" 2>&1 &
+    pids+=($!)
+    wait_for_line "$workdir/netns-link$i.log" "^ready" $!
+    ip addr add 10.0.$i.1/24 dev link$i || fail "failed to setup network"
+    ip link set link$i up || fail "failed to setup network"
+    in_inner $i ip link set lo up || fail "failed to setup network"
+    in_inner $i ip addr add 10.0.$i.2/24 dev wan || fail "failed to setup network"
+    in_inner $i ip link set wan up || fail "failed to setup network"
+done
 
 # prepare key
-common_args=(-u e2e -pa 10.0.0.1 -pp 8080)
+common_args=(-pp 8080)
 for arg in "${server_args[@]}"; do
     if [[ $arg == -e ]]; then
         head -c 32 /dev/urandom >"$workdir/key.bin"
@@ -97,35 +108,51 @@ for _ in $(seq 50); do
     sleep 0.1
 done
 
-stdbuf -oL "$shortwired" "${common_args[@]}" -c 192.168.2.1/24 -s "${server_args[@]}" >"$workdir/server.log" 2>&1 &
-server=$!
-pids+=($server)
-# the client fails if the server pad does not exist yet
-wait_for_line "$workdir/peer-linker.log" "pad e2e_server regist" $peer_linker_pid
-in_inner stdbuf -oL "$shortwired" "${common_args[@]}" -c 192.168.2.2/24 >"$workdir/client.log" 2>&1 &
-client=$!
-pids+=($client)
-
-wait_for_line "$workdir/server.log" "^ready" $server
-wait_for_line "$workdir/client.log" "^ready" $client
-
-# mtu calibration must settle at a sane value, not fall back to the minimum
-for side in server client; do
-    mtu=$(sed -n 's/^mtu calibrate to \([0-9]*\)$/\1/p' "$workdir/$side.log")
-    [[ -n $mtu && $mtu -ge 1300 ]] || fail "$side mtu calibrated to \"$mtu\""
-    if [[ $max_udp_packet_size != 0 ]]; then
-        [[ $mtu -lt $max_udp_packet_size ]] || fail "$side mtu calibrated to $mtu, exceeding the link limit $max_udp_packet_size"
-    fi
+# pair i: user e2e$i, server 192.168.2.(4i+1), client 192.168.2.(4i+2)
+servers=()
+clients=()
+for ((i = 0; i < num_pairs; i += 1)); do
+    pair_args=("${common_args[@]}" -u e2e$i -pa 10.0.$i.1)
+    # bind to the links, otherwise ice may pick a candidate on another pair's vnic
+    stdbuf -oL "$shortwired" "${pair_args[@]}" -b link$i -c 192.168.2.$((4 * i + 1))/24 -s "${server_args[@]}" >"$workdir/server$i.log" 2>&1 &
+    servers+=($!)
+    pids+=($!)
+    # the client fails if the server pad does not exist yet
+    wait_for_line "$workdir/peer-linker.log" "pad e2e${i}_server regist" $peer_linker_pid
+    in_inner $i stdbuf -oL "$shortwired" "${pair_args[@]}" -b wan -c 192.168.2.$((4 * i + 2))/24 >"$workdir/client$i.log" 2>&1 &
+    clients+=($!)
+    pids+=($!)
 done
 
-# traffic through the tunnel
-ping -c 3 -W 2 192.168.2.2 >>"$workdir/ping.log" 2>&1 || fail "ping server -> client failed"
-in_inner ping -c 3 -W 2 192.168.2.1 >>"$workdir/ping.log" 2>&1 || fail "ping client -> server failed"
-# large packets close to the calibrated mtu
-ping -c 3 -W 2 -s 1200 -M do 192.168.2.2 >>"$workdir/ping.log" 2>&1 || fail "large ping server -> client failed"
-in_inner ping -c 3 -W 2 -s 1200 -M do 192.168.2.1 >>"$workdir/ping.log" 2>&1 || fail "large ping client -> server failed"
+for ((i = 0; i < num_pairs; i += 1)); do
+    wait_for_line "$workdir/server$i.log" "^ready" ${servers[i]}
+    wait_for_line "$workdir/client$i.log" "^ready" ${clients[i]}
+done
 
-kill -0 $server 2>/dev/null || fail "server exited"
-kill -0 $client 2>/dev/null || fail "client exited"
+for ((i = 0; i < num_pairs; i += 1)); do
+    server_addr=192.168.2.$((4 * i + 1))
+    client_addr=192.168.2.$((4 * i + 2))
+
+    # mtu calibration must settle at a sane value, not fall back to the minimum
+    for side in server$i client$i; do
+        mtu=$(sed -n 's/^mtu calibrate to \([0-9]*\)$/\1/p' "$workdir/$side.log")
+        [[ -n $mtu && $mtu -ge 1300 ]] || fail "$side mtu calibrated to \"$mtu\""
+        if [[ $max_udp_packet_size != 0 ]]; then
+            [[ $mtu -lt $max_udp_packet_size ]] || fail "$side mtu calibrated to $mtu, exceeding the link limit $max_udp_packet_size"
+        fi
+    done
+
+    # traffic through the tunnel
+    ping -c 3 -W 2 $client_addr >>"$workdir/ping.log" 2>&1 || fail "ping server$i -> client$i failed"
+    in_inner $i ping -c 3 -W 2 $server_addr >>"$workdir/ping.log" 2>&1 || fail "ping client$i -> server$i failed"
+    # large packets close to the calibrated mtu
+    ping -c 3 -W 2 -s 1200 -M do $client_addr >>"$workdir/ping.log" 2>&1 || fail "large ping server$i -> client$i failed"
+    in_inner $i ping -c 3 -W 2 -s 1200 -M do $server_addr >>"$workdir/ping.log" 2>&1 || fail "large ping client$i -> server$i failed"
+done
+
+for ((i = 0; i < num_pairs; i += 1)); do
+    kill -0 ${servers[i]} 2>/dev/null || fail "server$i exited"
+    kill -0 ${clients[i]} 2>/dev/null || fail "client$i exited"
+done
 
 echo "pass"

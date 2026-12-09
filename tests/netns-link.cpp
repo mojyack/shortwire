@@ -1,7 +1,7 @@
 // connects the current network namespace and another one with a pair of tun devices
 // substitutes for veth, which may be unavailable on the test host
-// usage: netns-link NETNS_PATH [MAX_UDP_PACKET_SIZE]
-//   creates "link0" in the current namespace and "link1" in NETNS_PATH,
+// usage: netns-link NETNS_PATH LOCAL_IFNAME REMOTE_IFNAME [MAX_UDP_PACKET_SIZE]
+//   creates LOCAL_IFNAME in the current namespace and REMOTE_IFNAME in NETNS_PATH,
 //   then forwards packets between them until killed
 //   ipv4 udp packets larger than MAX_UDP_PACKET_SIZE are silently dropped, to simulate a path mtu black hole
 //   other packets are not limited so that the signaling (tcp) is not affected
@@ -34,20 +34,22 @@ auto create_tun(const char* const name) -> std::optional<FileDescriptor> {
 }
 
 auto run(const int argc, const char* const* const argv) -> bool {
-    ensure(argc == 2 || argc == 3, "usage: netns-link NETNS_PATH [MAX_UDP_PACKET_SIZE]");
-    const auto netns_path = argv[1];
-    auto       max_len    = std::numeric_limits<size_t>::max();
-    if(argc == 3) {
-        unwrap(value, from_chars<size_t>(argv[2]), "invalid packet size");
+    ensure(argc == 4 || argc == 5, "usage: netns-link NETNS_PATH LOCAL_IFNAME REMOTE_IFNAME [MAX_UDP_PACKET_SIZE]");
+    const auto netns_path  = argv[1];
+    const auto local_name  = argv[2];
+    const auto remote_name = argv[3];
+    auto       max_len     = std::numeric_limits<size_t>::max();
+    if(argc == 5) {
+        unwrap(value, from_chars<size_t>(argv[4]), "invalid packet size");
         max_len = value;
     }
-    unwrap_mut(link0, create_tun("link0"));
+    unwrap_mut(link0, create_tun(local_name));
     {
         const auto netns = FileDescriptor(open(netns_path, O_RDONLY));
         ensure(netns.as_handle() >= 0, "{}", strerror(errno));
         ensure(setns(netns.as_handle(), CLONE_NEWNET) == 0, "{}", strerror(errno));
     }
-    unwrap_mut(link1, create_tun("link1"));
+    unwrap_mut(link1, create_tun(remote_name));
     std::println("ready");
     std::fflush(stdout);
 

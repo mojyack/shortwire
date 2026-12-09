@@ -2,6 +2,7 @@
 #include <fcntl.h>
 #include <linux/if.h>
 #include <linux/if_tun.h>
+#include <net/route.h>
 #include <netinet/in.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -74,5 +75,22 @@ auto set_mtu(const int dev, const uint32_t mtu) -> bool {
 
     const auto sock = FileDescriptor(socket(AF_INET, SOCK_DGRAM, 0));
     ensure(ioctl(sock.as_handle(), SIOCSIFMTU, &ifr) == 0);
+    return true;
+}
+
+auto add_host_route(const int dev, const uint32_t address) -> bool {
+    auto ifr = ifreq();
+    ensure(ioctl(dev, TUNGETIFF, &ifr) == 0);
+
+    auto rt                                         = rtentry();
+    ((sockaddr_in*)&rt.rt_dst)->sin_family          = AF_INET;
+    ((sockaddr_in*)&rt.rt_dst)->sin_addr.s_addr     = htonl(address);
+    ((sockaddr_in*)&rt.rt_genmask)->sin_family      = AF_INET;
+    ((sockaddr_in*)&rt.rt_genmask)->sin_addr.s_addr = htonl(0xffffffff);
+    rt.rt_flags                                     = RTF_UP | RTF_HOST;
+    rt.rt_dev                                       = ifr.ifr_name;
+
+    const auto sock = FileDescriptor(socket(AF_INET, SOCK_DGRAM, 0));
+    ensure(ioctl(sock.as_handle(), SIOCADDRT, &rt) == 0, "{}", strerror(errno));
     return true;
 }
