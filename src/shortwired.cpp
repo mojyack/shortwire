@@ -1,3 +1,5 @@
+#include <fcntl.h>
+
 #include <coop/generator.hpp>
 #include <coop/io.hpp>
 #include <coop/select.hpp>
@@ -43,6 +45,7 @@ struct ShortWire {
     auto calibrate_mtu() -> coop::Async<bool>;
     auto handle_payload_datagram(BytesSpan data) -> bool;
     auto handle_datagram(BytesSpan data) -> bool;
+    auto send_batch(BytesSpan data, size_t segment_size) -> bool;
     auto vnic_reader_main() -> coop::Async<bool>;
 
     auto connect(coop::TaskInjector& injector) -> coop::Async<bool>;
@@ -121,34 +124,92 @@ auto ShortWire::handle_datagram(BytesSpan data) -> bool {
     return true;
 }
 
-auto ShortWire::vnic_reader_main() -> coop::Async<bool> {
-    // pt + plain packet
-    auto buf = BytesVec(1 + max_packet_len);
-    buf[0]   = proto::P2PPacketType::Payload;
-    // pt + iv + encrypted packet
-    auto encrypted = BytesVec(enc_cipher ? 1 + max_packet_len + enc_cipher->max_overhead() : 0);
-    if(enc_cipher) {
-        encrypted[0] = proto::P2PPacketType::Payload;
+// returns true if the mtu has to be calibrated
+// not a coroutine, since awaiting one costs an extra runner iteration per batch
+auto ShortWire::send_batch(const BytesSpan data, const size_t segment_size) -> bool {
+    const auto ret = p2p.send_data(data, segment_size);
+    if(ret != p2p::SendResult::Success) {
+        WARN("send failed: {}", std::to_underlying(ret));
     }
-    auto random_engine = RandomEngine();
-loop:
-    coop_ensure(!(co_await coop::wait_for_file(vnic.as_handle(), true, false)).error);
-    const auto len = read(vnic.as_handle(), buf.data() + 1, buf.size() - 1);
-    coop_ensure(len > 0, "{}", strerror(errno));
+    return ret == p2p::SendResult::MessageTooLarge;
+}
 
-    auto payload = BytesSpan(buf.data(), size_t(len) + 1);
+auto ShortWire::vnic_reader_main() -> coop::Async<bool> {
+    // queued packets are read at once and sent as a batch of datagrams with udp segmentation offload
+    // all datagrams in a batch have the same size, except for the last one which may be shorter
+    constexpr auto max_batch_count = p2p::ice::UDPSocket::max_segments;
+    constexpr auto max_batch_bytes = 65000; // below the max udp payload
+    const auto     overhead        = 1 /*pt*/ + (enc_cipher ? enc_cipher->max_overhead() : 0);
+
+    auto buf = BytesVec(max_packet_len);
+    // room for one more packet that does not fit in the current batch
+    auto batch         = BytesVec(max_batch_bytes + overhead + max_packet_len);
+    auto random_engine = RandomEngine();
+
+    const auto flags = fcntl(vnic.as_handle(), F_GETFL);
+    coop_ensure(flags >= 0 && fcntl(vnic.as_handle(), F_SETFL, flags | O_NONBLOCK) == 0, "{}", strerror(errno));
+
+    auto batch_len    = 0uz; // bytes in the batch
+    auto batch_count  = 0uz; // datagrams in the batch
+    auto segment_size = 0uz; // size of the datagrams in the batch
+    auto burst        = 0uz; // packets read since the last wait
+loop:
+    const auto len = read(vnic.as_handle(), buf.data(), buf.size());
+    if(len < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        if(batch_count > 0) {
+            if(send_batch(BytesSpan(batch).subspan(0, batch_len), segment_size)) {
+                coop_ensure(co_await calibrate_mtu());
+            }
+            batch_len   = 0;
+            batch_count = 0;
+        }
+        burst = 0;
+        coop_ensure(!(co_await coop::wait_for_file(vnic.as_handle(), true, false)).error);
+        goto loop;
+    }
+    coop_ensure(len > 0, "{}", strerror(errno));
+    burst += 1;
+
+    // append the packet to the batch
+    const auto packet = BytesMutSpan(batch).subspan(batch_len);
+    packet[0]         = proto::P2PPacketType::Payload;
+    auto packet_len   = 1uz;
     if(enc_cipher) {
         const auto iv_len = enc_cipher->iv_len();
-        const auto iv     = BytesMutSpan(encrypted).subspan(1, iv_len);
+        const auto iv     = packet.subspan(1, iv_len);
         random_engine.random_fill(iv);
-        coop_unwrap(enc_len, enc_cipher->encrypt(iv, payload.subspan(1), BytesMutSpan(encrypted).subspan(1 + iv_len)));
-        payload = BytesSpan(encrypted).subspan(0, 1 + iv_len + enc_len);
+        coop_unwrap(enc_len, enc_cipher->encrypt(iv, BytesSpan(buf).subspan(0, len), packet.subspan(1 + iv_len)));
+        packet_len += iv_len + enc_len;
+    } else {
+        std::memcpy(packet.data() + 1, buf.data(), len);
+        packet_len += len;
     }
 
-    if(const auto ret = p2p.send_data(payload); ret != p2p::SendResult::Success) {
-        WARN("send failed: {}", std::to_underlying(ret));
-        if(ret == p2p::SendResult::MessageTooLarge) {
+    if(batch_count > 0 && (packet_len > segment_size || batch_len + packet_len > max_batch_bytes)) {
+        // does not fit, send the batch without this packet
+        if(send_batch(BytesSpan(batch).subspan(0, batch_len), segment_size)) {
             coop_ensure(co_await calibrate_mtu());
+        }
+        std::memmove(batch.data(), packet.data(), packet_len);
+        batch_len   = 0;
+        batch_count = 0;
+    }
+    if(batch_count == 0) {
+        segment_size = packet_len;
+    }
+    batch_len += packet_len;
+    batch_count += 1;
+    if(packet_len < segment_size || batch_count >= max_batch_count) {
+        // a shorter datagram must be the last one
+        if(send_batch(BytesSpan(batch).subspan(0, batch_len), segment_size)) {
+            coop_ensure(co_await calibrate_mtu());
+        }
+        batch_len   = 0;
+        batch_count = 0;
+        if(burst >= max_batch_count) {
+            // let the other tasks (the ice agent) run
+            burst = 0;
+            co_await coop::yield();
         }
     }
     goto loop;

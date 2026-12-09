@@ -169,6 +169,9 @@ for ((i = 0; i < num_pairs; i += 1)); do
     # large packets close to the calibrated mtu
     ping -c 3 -W 2 -s 1200 -M do $client_addr >>"$workdir/ping.log" 2>&1 || fail "large ping server$i -> client$i failed"
     in_inner $i ping -c 3 -W 2 -s 1200 -M do $server_addr >>"$workdir/ping.log" 2>&1 || fail "large ping client$i -> server$i failed"
+    # bursts of packets, read from the vnic and sent at once
+    ping -c 64 -l 16 -i 0.01 -W 2 -s 1200 $client_addr >>"$workdir/ping.log" 2>&1 || fail "burst ping server$i -> client$i failed"
+    in_inner $i ping -c 64 -l 16 -i 0.01 -W 2 -s 1200 $server_addr >>"$workdir/ping.log" 2>&1 || fail "burst ping client$i -> server$i failed"
 done
 
 for ((i = 0; i < num_pairs; i += 1)); do
