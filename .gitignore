@@ -1,2 +1,6 @@
+/.claude
+/AGENTS.d/common
+/AGENTS.d/local
+/sessions
 /var
-/subprojects
+/prompts
