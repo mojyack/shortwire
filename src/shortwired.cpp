@@ -1,6 +1,10 @@
 #include <coop/generator.hpp>
+#include <coop/io.hpp>
+#include <coop/select.hpp>
+#include <coop/single-event.hpp>
 #include <coop/task-injector.hpp>
 #include <coop/thread.hpp>
+#include <coop/timer.hpp>
 
 #include "args.hpp"
 #include "common.hpp"
@@ -14,12 +18,10 @@
 #include "p2p/net/packet-parser.hpp"
 #include "plink/peer-linker-client.hpp"
 #include "protocol.hpp"
-#include "util/cleaner.hpp"
 #include "util/fd.hpp"
 #include "util/file-io.hpp"
 #include "util/random.hpp"
 #include "util/span.hpp"
-#include "util/timer-event.hpp"
 
 namespace {
 constexpr auto key_len = 32;
@@ -52,45 +54,51 @@ struct ShortWire {
     FileDescriptor            vnic;
     crypto::AutoCipherContext dec_context;
     Key                       key;
-    TimerEvent                conn_test_responded;
+    coop::SingleEvent*        conn_test_responded = nullptr; // valid while calibrate_mtu() is waiting
 
-    auto calibrate_mtu() -> bool;
+    auto calibrate_mtu() -> coop::Async<bool>;
     auto handle_payload_datagram(BytesSpan data) -> bool;
     auto handle_datagram(BytesSpan data) -> bool;
-    auto vnic_reader_main() -> bool;
+    auto vnic_reader_main() -> coop::Async<bool>;
 
     auto connect(coop::TaskInjector& injector) -> coop::Async<bool>;
 };
 
-auto ShortWire::calibrate_mtu() -> bool {
-
-    unwrap_mut(mtu, get_mtu(vnic.as_handle()));
+auto ShortWire::calibrate_mtu() -> coop::Async<bool> {
+    coop_unwrap_mut(mtu, get_mtu(vnic.as_handle()));
     const auto overhead = get_packet_overhead(args.tap, args.enc);
     auto       dummy    = BytesVec{proto::P2PPacketType::ConnectivityTest};
 loop:
-    ensure(mtu >= 500);
+    coop_ensure(mtu >= 500);
     dummy.resize(mtu + overhead);
-    conn_test_responded.clear();
-    const auto ret = p2p.send_data(dummy);
-    switch(ret) {
-    case p2p::SendResult::Success:
-        if(conn_test_responded.wait_for(std::chrono::seconds(1))) {
+    switch(p2p.send_data(dummy)) {
+    case p2p::SendResult::Success: {
+        // the response is delivered by the ice agent running on this runner, so wait asynchronously
+        auto event          = coop::SingleEvent();
+        conn_test_responded = &event;
+        auto       waiter   = [&event] -> coop::Async<void> { co_await event; };
+        auto       timeout  = [] -> coop::Async<void> { co_await coop::sleep(std::chrono::seconds(1)); };
+        const auto index    = co_await coop::select(waiter(), timeout());
+        conn_test_responded = nullptr;
+        if(index == 0) {
             goto finish;
         }
+    }
         [[fallthrough]];
     case p2p::SendResult::MessageTooLarge:
         mtu -= 10;
-        ensure(set_mtu(vnic.as_handle(), mtu));
+        coop_ensure(set_mtu(vnic.as_handle(), mtu));
         break;
     case p2p::SendResult::WouldBlock:
+        co_await coop::yield();
         break;
     case p2p::SendResult::UnknownError:
-        bail("send failed");
+        coop_bail("send failed");
     }
     goto loop;
 finish:
     std::println("mtu calibrate to {}", mtu);
-    return true;
+    co_return true;
 }
 
 auto ShortWire::handle_payload_datagram(BytesSpan data) -> bool {
@@ -127,7 +135,9 @@ auto ShortWire::handle_datagram(BytesSpan data) -> bool {
         p2p.send_data(std::array{proto::P2PPacketType::ConnectivityResponse});
     } break;
     case proto::P2PPacketType::ConnectivityResponse: {
-        conn_test_responded.notify();
+        if(conn_test_responded != nullptr) {
+            conn_test_responded->notify();
+        }
     } break;
     default:
         bail("invalid p2p packet: type={:02X}", uint8_t(data[0]));
@@ -135,14 +145,14 @@ auto ShortWire::handle_datagram(BytesSpan data) -> bool {
     return true;
 }
 
-auto ShortWire::vnic_reader_main() -> bool {
+auto ShortWire::vnic_reader_main() -> coop::Async<bool> {
     auto buf           = std::array<std::byte, 1 /*pt*/ + 1536>{proto::P2PPacketType::Payload};
     auto enc_context   = crypto::AutoCipherContext(crypto::alloc_cipher_context());
     auto random_engine = RandomEngine();
-    auto cleaner       = Cleaner{[] { PANIC("vnic reader panicked"); }};
 loop:
+    coop_ensure(!(co_await coop::wait_for_file(vnic.as_handle(), true, false)).error);
     const auto len = read(vnic.as_handle(), buf.data() + 1, buf.size() - 1);
-    ensure(len > 0);
+    coop_ensure(len > 0, "{}", strerror(errno));
 
     auto payload   = BytesSpan();
     auto encrypted = BytesVec();
@@ -157,7 +167,7 @@ loop:
         const auto iv   = BytesMutSpan(std::span(encrypted).subspan(1, crypto::aes::iv_len));
         const auto dest = BytesMutSpan(std::span(encrypted).subspan(1 + crypto::aes::iv_len));
         random_engine.random_fill(iv);
-        ensure(crypto::aes::encrypt(enc_context.get(), key, BytesRef<crypto::aes::iv_len>(iv), data, dest));
+        coop_ensure(crypto::aes::encrypt(enc_context.get(), key, BytesRef<crypto::aes::iv_len>(iv), data, dest));
         payload = encrypted;
     } break;
     case EncMethod::C20P1305: {
@@ -166,7 +176,7 @@ loop:
         const auto iv   = BytesMutSpan(std::span(encrypted).subspan(1, crypto::c20p1305::iv_len));
         const auto dest = BytesMutSpan(std::span(encrypted).subspan(1 + crypto::c20p1305::iv_len));
         random_engine.random_fill(iv);
-        ensure(crypto::c20p1305::encrypt(enc_context.get(), key, BytesRef<crypto::c20p1305::iv_len>(iv), {}, data, dest));
+        coop_ensure(crypto::c20p1305::encrypt(enc_context.get(), key, BytesRef<crypto::c20p1305::iv_len>(iv), {}, data, dest));
         payload = encrypted;
     } break;
     }
@@ -174,7 +184,7 @@ loop:
     if(const auto ret = p2p.send_data(payload); ret != p2p::SendResult::Success) {
         WARN("send failed: {}", std::to_underlying(ret));
         if(ret == p2p::SendResult::MessageTooLarge) {
-            ensure(calibrate_mtu());
+            coop_ensure(co_await calibrate_mtu());
         }
     }
     goto loop;
@@ -320,7 +330,7 @@ auto ShortWire::connect(coop::TaskInjector& injector) -> coop::Async<bool> {
     backend->on_closed = [] {};
 
     // calibrate mtu
-    coop_ensure(calibrate_mtu());
+    coop_ensure(co_await calibrate_mtu());
     std::println("ready");
 
     co_return true;
@@ -333,13 +343,14 @@ auto main(const int argc, const char* const* const argv) -> int {
     {
         auto runner   = coop::Runner();
         auto injector = coop::TaskInjector(runner);
-        auto setup    = [&] -> coop::Async<void> {
+        auto main     = [&] -> coop::Async<void> {
             ASSERT(co_await shortwire.connect(injector));
-            injector.blocker.stop();
+            injector.blocker.stop(); // signaling backend is no longer used
+            // the ice agent runs on this runner, so the vnic reader must not block it
+            ASSERT(co_await shortwire.vnic_reader_main(), "vnic reader failed");
         };
-        runner.push_task(setup());
+        runner.push_task(main());
         runner.run();
     }
-    shortwire.vnic_reader_main();
     return 0;
 }
