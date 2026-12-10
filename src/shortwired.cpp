@@ -404,6 +404,7 @@ auto ShortWire::connect(coop::TaskInjector& injector) -> coop::Async<bool> {
 
     // calibrate mtu
     coop_ensure(co_await calibrate_mtu());
+    coop_ensure(co_await backend->finish());
     std::println("ready");
 
     co_return true;
