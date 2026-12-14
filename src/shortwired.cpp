@@ -249,6 +249,7 @@ auto ShortWire::connect(coop::TaskInjector& injector) -> coop::Async<bool> {
     auto server_params_received = coop::SingleEvent();
     auto peer_address           = uint32_t();
     auto signaling_ready        = coop::SingleEvent();
+    auto peer_p2p_connected     = coop::SingleEvent();
 
     parser.send_data = [&](PrependableBuffer buffer) -> coop::Async<bool> {
         return backend->send(std::move(buffer));
@@ -259,6 +260,10 @@ auto ShortWire::connect(coop::TaskInjector& injector) -> coop::Async<bool> {
     };
     parser.callbacks.by_type[proto::Signaling::pt] = [this](net::Header /*header*/, PrependableBuffer buffer) -> coop::Async<bool> {
         return p2p.push_signaling_data(std::move(buffer));
+    };
+    parser.callbacks.by_type[proto::P2PConnected::pt] = [&peer_p2p_connected](net::Header /*header*/, PrependableBuffer /*buffer*/) -> coop::Async<bool> {
+        peer_p2p_connected.notify();
+        co_return true;
     };
     parser.callbacks.by_type[proto::ServerParameters::pt] = [this, &server_params_received, &peer_address](net::Header header, PrependableBuffer buffer) -> coop::Async<bool> {
         co_unwrap_v_mut(request, (serde::load<net::BinaryFormat, proto::ServerParameters>(buffer.body())));
@@ -391,6 +396,11 @@ auto ShortWire::connect(coop::TaskInjector& injector) -> coop::Async<bool> {
         .bind_device = args.bind_device,
     }));
     std::println("connected");
+
+    // closing the signaling channel is fatal while the peer is connecting
+    backend->on_closed = [&peer_p2p_connected] { peer_p2p_connected.notify(); };
+    coop_ensure(co_await parser.send_packet(proto::P2PConnected{}));
+    co_await peer_p2p_connected;
 
     // backend is no longer used
     parser.send_data = [&](PrependableBuffer) -> coop::Async<bool> {

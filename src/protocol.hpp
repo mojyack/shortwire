@@ -43,6 +43,11 @@ struct ClientParameters {
     SerdeFieldsEnd;
 };
 
+// sent by both peers after p2p connection is established
+struct P2PConnected {
+    constexpr static auto pt = net::PacketID(0x06);
+};
+
 // p2p packets
 struct P2PPacketType {
     constexpr static auto Payload              = std::byte(0x00);
