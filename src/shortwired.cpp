@@ -2,11 +2,9 @@
 
 #include <coop/generator.hpp>
 #include <coop/io.hpp>
-#include <coop/select.hpp>
 #include <coop/single-event.hpp>
 #include <coop/task-injector.hpp>
 #include <coop/thread.hpp>
-#include <coop/timer.hpp>
 
 #include "args.hpp"
 #include "common.hpp"
@@ -68,13 +66,11 @@ loop:
     switch(p2p.send_data(dummy)) {
     case p2p::SendResult::Success: {
         // the response is delivered by the ice agent running on this runner, so wait asynchronously
-        auto event          = coop::SingleEvent();
-        conn_test_responded = &event;
-        auto       waiter   = [&event] -> coop::Async<void> { co_await event; };
-        auto       timeout  = [] -> coop::Async<void> { co_await coop::sleep(std::chrono::seconds(1)); };
-        const auto index    = co_await coop::select(waiter(), timeout());
-        conn_test_responded = nullptr;
-        if(index == 0) {
+        auto event           = coop::SingleEvent();
+        conn_test_responded  = &event;
+        const auto responded = co_await coop::wait_for_event(event, 1'000'000);
+        conn_test_responded  = nullptr;
+        if(responded) {
             goto finish;
         }
     }
@@ -423,8 +419,8 @@ auto main(const int argc, const char* const* const argv) -> int {
             // the ice agent runs on this runner, so the vnic reader must not block it
             ASSERT(co_await shortwire.vnic_reader_main(), "vnic reader failed");
         };
-        runner.push_task(main());
-        runner.run();
+        ASSERT(runner.push_task(main()), "failed to push main task");
+        ASSERT(runner.run(), "deadlock detected");
     }
     return 0;
 }
